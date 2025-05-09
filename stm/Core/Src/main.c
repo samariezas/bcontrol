@@ -111,8 +111,6 @@ int main(void)
   while (1)
   {
     APP_Loop();
-    HAL_GPIO_TogglePin(CLK_GPIO_Port, CLK_Pin);
-    HAL_Delay(1000);
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
