@@ -21,7 +21,8 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
-
+#include "stm32c0xx_hal_uart.h"
+#include "main.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -106,15 +107,10 @@ int main(void)
 
   /* Infinite loop */
   /* USER CODE BEGIN WHILE */
-  const unsigned char* buffer = (unsigned char*)"uart2      ";
+  APP_Setup();
   while (1)
   {
-    if (HAL_UART_Transmit(&huart2, buffer, 6, 1000) != HAL_OK) {
-        while(1) {
-            HAL_GPIO_TogglePin(CLK_GPIO_Port, CLK_Pin);
-            HAL_Delay(10000);
-        }
-    }
+    APP_Loop();
     HAL_GPIO_TogglePin(CLK_GPIO_Port, CLK_Pin);
     HAL_Delay(1000);
     /* USER CODE END WHILE */
@@ -282,6 +278,8 @@ static void MX_USART2_UART_Init(void)
     Error_Handler();
   }
   /* USER CODE BEGIN USART2_Init 2 */
+  USART2->CR1 |= USART_CR1_RXNEIE_RXFNEIE;
+  NVIC_EnableIRQ(USART2_IRQn);
 
   /* USER CODE END USART2_Init 2 */
 
