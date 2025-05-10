@@ -1,7 +1,7 @@
 use std::{env, sync::mpsc::{self, Receiver, Sender}, thread::JoinHandle, time::Duration};
-use crossterm::event::{self, Event, KeyCode, KeyEventKind};
-use ratatui::{layout::{Constraint, Layout}, widgets::{Block, Borders, Paragraph}, DefaultTerminal, Frame};
+use ratatui::{crossterm::event::{self, Event, KeyCode, KeyEventKind}, layout::{Constraint, Layout, Rect}, style::{Color, Style}, text::Span, widgets::{Block, Borders, Paragraph, Wrap}, DefaultTerminal, Frame};
 use serialport::{self, SerialPort};
+use tui_input::{backend::crossterm::EventHandler, Input};
 
 #[derive(Debug)]
 struct IncompletePacket {
@@ -106,6 +106,12 @@ impl Default for AppState {
     }
 }
 
+#[derive(PartialEq, Eq)]
+enum InputMode {
+    Normal,
+    Editing,
+}
+
 struct App {
     state: AppState,
     error_counter: usize,
@@ -115,6 +121,8 @@ struct App {
     serial_tx: Sender<TxPacket>,
     reader_thread: JoinHandle<()>,
     writer_thread: JoinHandle<()>,
+    input: Input,
+    input_mode: InputMode,
 }
 
 enum TxPacket {
@@ -225,6 +233,8 @@ impl App {
             serial_tx: writer_tx,
             reader_thread,
             writer_thread,
+            input: Input::default(),
+            input_mode: InputMode::Normal,
         }
     }
 
@@ -256,6 +266,9 @@ impl App {
                     Ok(v) => {
                         if let Some(s) = Self::parse_status_packet(&v) {
                             self.state = s;
+                            if self.input_mode == InputMode::Normal {
+                                self.input = self.input.with_value(self.state.frequency_decihertz.to_string());
+                            }
                             self.packet_counter += 1;
                         } else {
                             self.error_counter += 1;
@@ -266,18 +279,33 @@ impl App {
             }
             match event::poll(Duration::from_millis(50)) {
                 Ok(true) => { 
-                    if let Event::Key(key) = event::read()? {
-                        if key.kind == KeyEventKind::Press {
-                            match key.code {
-                                KeyCode::Char('q') => break Ok(()),
-                                KeyCode::Char('s') => { self.serial_tx.send(TxPacket::ToggleClock).unwrap(); },
-                                KeyCode::Char('t') => { self.serial_tx.send(TxPacket::ToggleClockEnable).unwrap(); },
-                                KeyCode::Char('j') => { self.serial_tx.send(TxPacket::ToggleJump).unwrap(); },
-                                KeyCode::Char('i') => { self.serial_tx.send(TxPacket::ToggleIncrement).unwrap(); },
-                                KeyCode::Char('c') => { self.serial_tx.send(TxPacket::ToggleClear).unwrap(); },
-                                KeyCode::Char('o') => { self.serial_tx.send(TxPacket::ToggleOutput).unwrap(); },
-                                _ => {},
-                            }
+                    let event = event::read()?;
+                    if let Event::Key(key) = event {
+                        match self.input_mode {
+                            InputMode::Normal => {
+                                if key.kind == KeyEventKind::Press {
+                                    match key.code {
+                                        KeyCode::Char('q') => break Ok(()),
+                                        KeyCode::Char('s') => { self.serial_tx.send(TxPacket::ToggleClock).unwrap(); },
+                                        KeyCode::Char('t') => { self.serial_tx.send(TxPacket::ToggleClockEnable).unwrap(); },
+                                        KeyCode::Char('j') => { self.serial_tx.send(TxPacket::ToggleJump).unwrap(); },
+                                        KeyCode::Char('i') => { self.serial_tx.send(TxPacket::ToggleIncrement).unwrap(); },
+                                        KeyCode::Char('c') => { self.serial_tx.send(TxPacket::ToggleClear).unwrap(); },
+                                        KeyCode::Char('o') => { self.serial_tx.send(TxPacket::ToggleOutput).unwrap(); },
+                                        KeyCode::Char('e') => { self.start_editing(); },
+                                        _ => {},
+                                    }
+                                }
+                            },
+                            InputMode::Editing => match key.code {
+                                KeyCode::Enter => {
+                                    self.push_message();
+                                    self.stop_editing();
+                                },
+                                _ => {
+                                    self.input.handle_event(&event);
+                                },
+                            },
                         }
                     }
                 },
@@ -287,11 +315,31 @@ impl App {
         }
     }
 
+    fn start_editing(&mut self) {
+        self.input_mode = InputMode::Editing
+    }
+
+    fn stop_editing(&mut self) {
+        self.input_mode = InputMode::Normal
+    }
+
+    fn push_message(&mut self) {
+        let val = self.input.value();
+        match val.parse::<u32>() {
+            Ok(val) => {
+                if val <= 50000 {
+                    self.serial_tx.send(TxPacket::ChangeFrequency(val)).unwrap();
+                }
+            }
+            Err(_) => {},
+        }
+    }
+
     fn draw(&self, frame: &mut Frame) {
         let vertical = Layout::vertical([
             Constraint::Length(3),
             Constraint::Length(3),
-            Constraint::Length(1),
+            Constraint::Fill(1),
         ]);
         let [
             top,
@@ -300,13 +348,14 @@ impl App {
         ] = vertical.areas(frame.area());
 
         let top_areas = Layout::horizontal([
-            Constraint::Fill(4),
+            Constraint::Fill(3),
+            Constraint::Fill(3),
             Constraint::Fill(1),
             Constraint::Fill(1),
         ]);
 
         let [
-            clock, packets, errors
+            clock, frequency, packets, errors
         ] = top_areas.areas(top);
 
         let signals_areas = Layout::horizontal([
@@ -323,16 +372,38 @@ impl App {
             sig4,
         ] = signals_areas.areas(signals);
 
+        fn make_block_styled<'a>(name: &'a str, val: Span<'a>) -> Paragraph<'a> {
+            let block = Block::new()
+                .borders(Borders::ALL)
+                .title(name);
+            Paragraph::new(val)
+                .block(block)
+        }
+
         fn make_block(name: &str, val: String) -> Paragraph<'_> {
-            let block = Block::new().borders(Borders::ALL);
-            Paragraph::new(format!("{}: {}", name, val))
+            let block = Block::new()
+                .borders(Borders::ALL)
+                .title(name);
+            Paragraph::new(val)
                 .block(block)
         }
 
         fn make_block_cond(name: &str, val: bool) -> Paragraph<'_> {
-            make_block(name, if val { "ON".to_owned() } else { "OFF".to_owned() })
+            let text = if val {
+                Span::styled(
+                    "ON",
+                    Style::default()
+                )
+            } else {
+                Span::styled(
+                    "OFF",
+                    Style::default().fg(Color::DarkGray)
+                )
+            };
+            make_block_styled(name, text)
         }
 
+        self.render_input(frame, frequency);
         frame.render_widget(make_block_cond("Clock", self.state.clock_running), clock);
         frame.render_widget(make_block("Errors", self.error_counter.to_string()), errors);
         frame.render_widget(make_block("Packets", self.packet_counter.to_string()), packets);
@@ -341,7 +412,34 @@ impl App {
         frame.render_widget(make_block_cond("JMP", self.state.jump), sig2);
         frame.render_widget(make_block_cond("CLR", self.state.clear), sig3);
         frame.render_widget(make_block_cond("OUT", self.state.output), sig4);
-        frame.render_widget("(Q)uit | (S)tep | (T)oggle Clock | (J)ump | (I)ncrement | (C)lear | (O)utput", help);
+
+        let help_paragraph =
+            Paragraph::new("(Q)uit | (S)tep | (T)oggle Clock | (J)ump | (I)ncrement | (C)lear | (O)utput | (E)dit clock period")
+            .wrap(Wrap { trim: true });
+        frame.render_widget(help_paragraph, help);
+    }
+
+    fn render_input(&self, frame: &mut Frame, area: Rect) {
+        // keep 2 for borders and 1 for cursor
+        let width = area.width.max(3) - 3;
+        let scroll = self.input.visual_scroll(width as usize);
+        let style = match self.input_mode {
+            InputMode::Normal => Style::default(),
+            InputMode::Editing => Color::Yellow.into(),
+        };
+
+        let input = Paragraph::new(self.input.value())
+            .style(style)
+            .scroll((0, scroll as u16))
+            .block(Block::bordered().title("Clock Half-period (ms)"));
+        frame.render_widget(input, area);
+
+        if self.input_mode == InputMode::Editing {
+            // Ratatui hides the cursor unless it's explicitly set. Position the  cursor past the
+            // end of the input text and one line down from the border to the input line
+            let x = self.input.visual_cursor().max(scroll) - scroll + 1;
+            frame.set_cursor_position((area.x + x as u16, area.y + 1))
+        }
     }
 }
 

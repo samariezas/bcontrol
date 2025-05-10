@@ -9,15 +9,54 @@
 
 #define USARTx (USART2)
 
-#define TOGGLE_CLK() do { HAL_GPIO_TogglePin(CLK_GPIO_Port, CLK_Pin); } while(0)
-#define TIMER_ENABLE() do { TIM3->CNT = 0; TIM3->CR1 |= TIM_CR1_CEN; } while(0)
-#define TIMER_DISABLE() do { TIM3->CR1 &= ~TIM_CR1_CEN; } while(0)
-#define TIMER_SET_PRESCALER(psc) do { TIM3->PSC = (psc); } while(0)
+typedef enum {
+    gpio_clk = 0,
+    gpio_jmp = 1,
+    gpio_ce = 2,
+    gpio_clr = 3,
+    gpio_oe = 4,
+gpio_last = 5,
+} gpio_id_t;
 
-#define SET_JUMP(X) do { HAL_GPIO_WritePin(JMP_GPIO_Port, JMP_Pin, ((X) ? GPIO_PIN_RESET : GPIO_PIN_RESET)); } while(0)
-#define SET_INCREMENT(X) do { HAL_GPIO_WritePin(CE_GPIO_Port, CE_Pin, ((X) ? GPIO_PIN_RESET : GPIO_PIN_RESET)); } while(0)
-#define SET_CLEAR(X) do { HAL_GPIO_WritePin(CLR_GPIO_Port, CLR_Pin, ((X) ? GPIO_PIN_RESET : GPIO_PIN_RESET)); } while(0)
-#define SET_OUTPUT(X) do { HAL_GPIO_WritePin(OE_GPIO_Port, OE_Pin, ((X) ? GPIO_PIN_RESET : GPIO_PIN_RESET)); } while(0)
+static struct {
+    GPIO_TypeDef *port;
+    uint16_t pin;
+    bool invert;
+} GPIOs[gpio_last] = {
+    [gpio_clk] = { .port = CLK_GPIO_Port, .pin = CLK_Pin, .invert = false },
+    [gpio_jmp] = { .port = JMP_GPIO_Port, .pin = JMP_Pin, .invert = false },
+    [gpio_ce] =  { .port = CE_GPIO_Port,  .pin = CE_Pin , .invert = false },
+    [gpio_clr] = { .port = CLR_GPIO_Port, .pin = CLR_Pin, .invert = false },
+    [gpio_oe] =  { .port = OE_GPIO_Port,  .pin = OE_Pin , .invert = true  },
+};
+
+static void gpio_toggle(gpio_id_t gpio) {
+    HAL_GPIO_TogglePin(GPIOs[gpio].port, GPIOs[gpio].pin);
+}
+
+static bool gpio_read(gpio_id_t gpio) {
+    bool state = HAL_GPIO_ReadPin(GPIOs[gpio].port, GPIOs[gpio].pin) == GPIO_PIN_SET;
+    if (GPIOs[gpio].invert) state = !state;
+    return state;
+}
+
+static void gpio_write(gpio_id_t gpio, bool state) {
+    if (GPIOs[gpio].invert) state = !state;
+    HAL_GPIO_WritePin(GPIOs[gpio].port, GPIOs[gpio].pin, (state ? GPIO_PIN_SET : GPIO_PIN_RESET));
+}
+
+static void timer_control(bool enable) {
+    if (enable) { TIM3->CNT = 0; TIM3->CR1 |= TIM_CR1_CEN; }
+    else { TIM3->CR1 &= ~TIM_CR1_CEN; }
+}
+
+static void timer_set_prescaler(uint32_t val) {
+    TIM3->PSC = val;
+}
+
+static uint32_t timer_get_prescaler(void) {
+    return TIM3->PSC;
+}
 
 typedef enum {
     reader_state_waiting_for_init_byte,
@@ -144,6 +183,15 @@ void APP_PushUartByte(uint8_t byte) {
 void APP_Setup(void) {
     incoming_buffer.state = reader_state_waiting_for_init_byte;
     packet_buffer.ready = false;
+
+    app_status.frequency_prescaler = timer_get_prescaler();
+    app_status.flags = (flags_payload_t) {
+        .clock_running = false,
+        .increment = gpio_read(gpio_ce),
+        .jump = gpio_read(gpio_jmp),
+        .clear = gpio_read(gpio_clr),
+        .output = gpio_read(gpio_oe),
+    };
 }
 
 void APP_TransmitPacket(const uint8_t *data, size_t length) {
@@ -172,18 +220,17 @@ static void APP_HandlePacketRX(void) {
         case packet_type_toggle_clk: {
             if (len != 0) break;
             if (app_status.flags.clock_running) break;
-            TOGGLE_CLK();
+            gpio_toggle(gpio_clk);
         }; break;
         case packet_type_change_frequency: {
             if (len != sizeof(packet->payload.frequency_update)) break;
             app_status.frequency_prescaler = packet->payload.frequency_update.frequency_prescaler;
-            TIMER_SET_PRESCALER(app_status.frequency_prescaler);
+            timer_set_prescaler(app_status.frequency_prescaler);
         }; break;
         case packet_type_toggle_clock_enable: {
             if (len != 0) break;
             app_status.flags.clock_running = !app_status.flags.clock_running;
-            if (app_status.flags.clock_running) TIMER_ENABLE();
-            else TIMER_DISABLE();
+            timer_control(app_status.flags.clock_running);
         }; break;
         case packet_type_toggle_jump: {
             if (len != 0) break;
@@ -191,17 +238,17 @@ static void APP_HandlePacketRX(void) {
             // break if would enable both output and jump
             if (app_status.flags.output && !app_status.flags.jump) break;
             app_status.flags.jump = !app_status.flags.jump;
-            SET_JUMP(app_status.flags.jump);
+            gpio_write(gpio_jmp, app_status.flags.jump);
         }; break;
         case packet_type_toggle_increment: {
             if (len != 0) break;
             app_status.flags.increment = !app_status.flags.increment;
-            SET_INCREMENT(app_status.flags.jump);
+            gpio_write(gpio_ce, app_status.flags.increment);
         }; break;
         case packet_type_toggle_clear: {
             if (len != 0) break;
             app_status.flags.clear = !app_status.flags.clear;
-            SET_CLEAR(app_status.flags.jump);
+            gpio_write(gpio_clr, app_status.flags.clear);
         }; break;
         case packet_type_toggle_output: {
             if (len != 0) break;
@@ -209,7 +256,7 @@ static void APP_HandlePacketRX(void) {
             // break if would enable both output and jump
             if (app_status.flags.jump && !app_status.flags.output) break;
             app_status.flags.output = !app_status.flags.output;
-            SET_OUTPUT(app_status.flags.jump);
+            gpio_write(gpio_oe, app_status.flags.output);
         }; break;
     }
 }
