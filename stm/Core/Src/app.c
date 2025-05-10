@@ -7,6 +7,11 @@
 
 #define USARTx (USART2)
 
+#define TOGGLE_CLK() do { HAL_GPIO_TogglePin(CLK_GPIO_Port, CLK_Pin); } while(0)
+#define TIMER_ENABLE() do { TIM3->CNT = 0; TIM3->CR1 |= TIM_CR1_CEN; } while(0)
+#define TIMER_DISABLE() do { TIM3->CR1 &= ~TIM_CR1_CEN; } while(0)
+#define TIMER_SET_PRESCALER(psc) do { TIM3->PSC = (psc); } while(0)
+
 typedef enum {
     reader_state_waiting_for_init_byte,
     reader_state_waiting_for_len,
@@ -27,6 +32,11 @@ static struct {
     size_t len;
     bool ready;
 } packet_buffer;
+
+static struct __attribute__((packed)) {
+    uint8_t timer_enabled;
+    uint8_t output_enabled; 
+} app_status;
 
 static void UART_SendByte(uint8_t data) {
     while (!(USARTx->ISR & USART_ISR_TXE_TXFNF));
@@ -60,6 +70,7 @@ static uint16_t crc16(uint16_t crcValue, uint8_t newByte) {
 void APP_PushUartByte(uint8_t byte) {
     switch (incoming_buffer.state) {
         case reader_state_waiting_for_init_byte: {
+            if (packet_buffer.ready) return;
             if (byte == 0xA1) {
                 incoming_buffer.crc = crc16(0, byte);
                 incoming_buffer.state = reader_state_waiting_for_len;
@@ -116,13 +127,46 @@ void APP_TransmitPacket(const uint8_t *data, size_t length) {
     UART_SendByte((crc >> 8) & 0xff);
 }
 
+typedef struct __attribute__((packed)) {
+    uint8_t type;
+    union {
+        struct {
+            uint32_t frequency_prescaler;
+        } frequency_update;
+        struct {
+            uint8_t clock_running;
+            uint8_t jump;
+            uint8_t load;
+            uint8_t clear;
+            uint8_t output;
+        } flags;
+    } payload;
+} packet_t;
+
+static void APP_HandlePacketRX(void) {
+    size_t len = packet_buffer.len;
+    if (len < 1) return;
+
+    packet_t *packet = (packet_t*)packet_buffer.data;
+    if (packet->type == 1) {
+        if (len != 1) return;
+        TOGGLE_CLK();
+    } else if (packet->type == 2) {
+        if (len != 1 + sizeof(packet->payload.frequency_update)) return;
+
+        TIMER_SET_PRESCALER(packet->payload.frequency_update.frequency_prescaler);
+    } else if (packet->type == 3) {
+        if (len != 1 + sizeof(packet->payload.flags)) return;
+
+        if (packet->payload.flags.clock_running) TIMER_ENABLE();
+        else TIMER_DISABLE();
+    }
+}
+
 void APP_Loop(void) {
     static size_t counter = 0;
     if (packet_buffer.ready) {
-        counter++;
+        APP_HandlePacketRX();
         packet_buffer.ready = false;
-        char buffer[256];
-        int len = snprintf(buffer, sizeof(buffer), "Counter: %u\n", counter);
-        APP_TransmitPacket(buffer, len);
     }
 }

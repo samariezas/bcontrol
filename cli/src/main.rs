@@ -84,10 +84,32 @@ impl ReaderState {
     }
 }
 
+struct AppState {
+    frequency_decihertz: u32,
+    clock_running: bool,
+    jump: bool,
+    load: bool,
+    clear: bool,
+    output: bool,
+}
+
+impl Default for AppState {
+    fn default() -> Self {
+        Self {
+            frequency_decihertz: 10,
+            clock_running: false,
+            jump: false,
+            load: false,
+            clear: false,
+            output: false,
+        }
+    }
+}
+
 struct App {
+    state: AppState,
     counter: usize,
     port: Box<dyn SerialPort>,
-    clock_running: bool,
     serial_rx: Receiver<Result<Packet, ReadError>>,
     serial_tx: Sender<Packet>,
     reader_thread: JoinHandle<()>,
@@ -165,9 +187,9 @@ impl App {
         let reader_thread = std::thread::spawn(move || { Self::reader_thread_entry(reader_tx, port_rx); });
         let writer_thread = std::thread::spawn(move || { Self::writer_thread_entry(writer_rx, port_tx); });
         Self {
+            state: AppState::default(),
             counter: 0,
             port,
-            clock_running: false,
             serial_rx: reader_rx,
             serial_tx: writer_tx,
             reader_thread,
@@ -176,7 +198,6 @@ impl App {
     }
 
     fn run(mut self, mut terminal: DefaultTerminal) -> std::io::Result<()> {
-        let mut counter_inner: usize = 0;
         loop {
             terminal.draw(|frame| self.draw(frame))?;
             while let Ok(v) = self.serial_rx.try_recv() {
@@ -190,6 +211,20 @@ impl App {
                         if key.kind == KeyEventKind::Press {
                             match key.code {
                                 KeyCode::Char('q') => break Ok(()),
+                                KeyCode::Char('s') => {
+                                    self.serial_tx.send(Packet ( vec![0x1] )).unwrap();
+                                },
+                                KeyCode::Char('t') => {
+                                    self.state.clock_running = !self.state.clock_running;
+                                    self.serial_tx.send(Packet ( vec![
+                                        0x3,
+                                        if self.state.clock_running { 1 } else { 0 },
+                                        0x0,
+                                        0x0,
+                                        0x0,
+                                        0x0
+                                    ] )).unwrap();
+                                },
                                 _ => {},
                             }
                         }
@@ -197,10 +232,6 @@ impl App {
                 },
                 Ok(false) => {},
                 Err(_) => todo!(),
-            }
-            counter_inner += 1;
-            if counter_inner % 8 == 0 {
-                self.serial_tx.send(Packet ( vec![0x1, 0x3] )).unwrap();
             }
         }
     }

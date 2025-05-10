@@ -163,6 +163,12 @@ void EXTI4_15_IRQHandler(void)
 void TIM3_IRQHandler(void)
 {
   /* USER CODE BEGIN TIM3_IRQn 0 */
+  if (TIM3->SR & TIM_SR_UIF)
+  {
+    HAL_GPIO_TogglePin(CLK_GPIO_Port, CLK_Pin);
+    TIM3->SR &= ~TIM_SR_UIF;
+  }
+  return;
 
   /* USER CODE END TIM3_IRQn 0 */
   HAL_TIM_IRQHandler(&htim3);
