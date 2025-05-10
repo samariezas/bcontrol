@@ -193,7 +193,6 @@ static void MX_TIM3_Init(void)
   }
   /* USER CODE BEGIN TIM3_Init 2 */
   TIM3->DIER |= TIM_DIER_UIE;
-  TIM3->CR1 |= TIM_CR1_CEN;
   NVIC_EnableIRQ(TIM3_IRQn);
 
   /* USER CODE END TIM3_Init 2 */

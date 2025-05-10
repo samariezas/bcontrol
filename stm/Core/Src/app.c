@@ -1,6 +1,8 @@
 #include "main.h"
 #include "app.h"
+#include "stm32c0xx_hal.h"
 #include "stm32c0xx_hal_uart.h"
+#include "stm32c0xx_hal_gpio.h"
 #include <stdio.h>
 #include <stdbool.h>
 #include <string.h>
@@ -12,12 +14,27 @@
 #define TIMER_DISABLE() do { TIM3->CR1 &= ~TIM_CR1_CEN; } while(0)
 #define TIMER_SET_PRESCALER(psc) do { TIM3->PSC = (psc); } while(0)
 
+#define SET_JUMP(X) do { HAL_GPIO_WritePin(JMP_GPIO_Port, JMP_Pin, ((X) ? GPIO_PIN_RESET : GPIO_PIN_RESET)); } while(0)
+#define SET_INCREMENT(X) do { HAL_GPIO_WritePin(CE_GPIO_Port, CE_Pin, ((X) ? GPIO_PIN_RESET : GPIO_PIN_RESET)); } while(0)
+#define SET_CLEAR(X) do { HAL_GPIO_WritePin(CLR_GPIO_Port, CLR_Pin, ((X) ? GPIO_PIN_RESET : GPIO_PIN_RESET)); } while(0)
+#define SET_OUTPUT(X) do { HAL_GPIO_WritePin(OE_GPIO_Port, OE_Pin, ((X) ? GPIO_PIN_RESET : GPIO_PIN_RESET)); } while(0)
+
 typedef enum {
     reader_state_waiting_for_init_byte,
     reader_state_waiting_for_len,
     reader_state_waiting_for_data,
     reader_state_waiting_for_crc,
 } reader_state_t;
+
+typedef enum {
+    packet_type_toggle_clk = 1,
+    packet_type_change_frequency = 2,
+    packet_type_toggle_clock_enable = 3,
+    packet_type_toggle_jump = 4,
+    packet_type_toggle_increment = 5,
+    packet_type_toggle_clear = 6,
+    packet_type_toggle_output = 7,
+} packet_type_t;
 
 static struct {
     uint16_t crc;
@@ -33,9 +50,27 @@ static struct {
     bool ready;
 } packet_buffer;
 
+typedef struct __attribute__((packed)) {
+    uint8_t clock_running;
+    uint8_t increment;
+    uint8_t jump;
+    uint8_t clear;
+    uint8_t output;
+} flags_payload_t;
+
+typedef struct __attribute__((packed)) {
+    uint8_t type;
+    union {
+        struct {
+            uint32_t frequency_prescaler;
+        } frequency_update;
+        flags_payload_t flags;
+    } payload;
+} packet_t;
+
 static struct __attribute__((packed)) {
-    uint8_t timer_enabled;
-    uint8_t output_enabled; 
+    uint32_t frequency_prescaler;
+    flags_payload_t flags;
 } app_status;
 
 static void UART_SendByte(uint8_t data) {
@@ -127,46 +162,74 @@ void APP_TransmitPacket(const uint8_t *data, size_t length) {
     UART_SendByte((crc >> 8) & 0xff);
 }
 
-typedef struct __attribute__((packed)) {
-    uint8_t type;
-    union {
-        struct {
-            uint32_t frequency_prescaler;
-        } frequency_update;
-        struct {
-            uint8_t clock_running;
-            uint8_t jump;
-            uint8_t load;
-            uint8_t clear;
-            uint8_t output;
-        } flags;
-    } payload;
-} packet_t;
-
 static void APP_HandlePacketRX(void) {
     size_t len = packet_buffer.len;
     if (len < 1) return;
+    len--;
 
     packet_t *packet = (packet_t*)packet_buffer.data;
-    if (packet->type == 1) {
-        if (len != 1) return;
-        TOGGLE_CLK();
-    } else if (packet->type == 2) {
-        if (len != 1 + sizeof(packet->payload.frequency_update)) return;
+    switch ((packet_type_t)packet->type) {
+        case packet_type_toggle_clk: {
+            if (len != 0) break;
+            if (app_status.flags.clock_running) break;
+            TOGGLE_CLK();
+        }; break;
+        case packet_type_change_frequency: {
+            if (len != sizeof(packet->payload.frequency_update)) break;
+            app_status.frequency_prescaler = packet->payload.frequency_update.frequency_prescaler;
+            TIMER_SET_PRESCALER(app_status.frequency_prescaler);
+        }; break;
+        case packet_type_toggle_clock_enable: {
+            if (len != 0) break;
+            app_status.flags.clock_running = !app_status.flags.clock_running;
+            if (app_status.flags.clock_running) TIMER_ENABLE();
+            else TIMER_DISABLE();
+        }; break;
+        case packet_type_toggle_jump: {
+            if (len != 0) break;
 
-        TIMER_SET_PRESCALER(packet->payload.frequency_update.frequency_prescaler);
-    } else if (packet->type == 3) {
-        if (len != 1 + sizeof(packet->payload.flags)) return;
+            // break if would enable both output and jump
+            if (app_status.flags.output && !app_status.flags.jump) break;
+            app_status.flags.jump = !app_status.flags.jump;
+            SET_JUMP(app_status.flags.jump);
+        }; break;
+        case packet_type_toggle_increment: {
+            if (len != 0) break;
+            app_status.flags.increment = !app_status.flags.increment;
+            SET_INCREMENT(app_status.flags.jump);
+        }; break;
+        case packet_type_toggle_clear: {
+            if (len != 0) break;
+            app_status.flags.clear = !app_status.flags.clear;
+            SET_CLEAR(app_status.flags.jump);
+        }; break;
+        case packet_type_toggle_output: {
+            if (len != 0) break;
 
-        if (packet->payload.flags.clock_running) TIMER_ENABLE();
-        else TIMER_DISABLE();
+            // break if would enable both output and jump
+            if (app_status.flags.jump && !app_status.flags.output) break;
+            app_status.flags.output = !app_status.flags.output;
+            SET_OUTPUT(app_status.flags.jump);
+        }; break;
     }
 }
 
+static void APP_TxStatus(void) {
+    APP_TransmitPacket((const uint8_t*)&app_status, sizeof(app_status));
+}
+
 void APP_Loop(void) {
-    static size_t counter = 0;
+    static uint32_t last_tx = 0;
+    uint32_t current_tick = HAL_GetTick();
     if (packet_buffer.ready) {
         APP_HandlePacketRX();
+        APP_TxStatus();
+        last_tx = current_tick;
         packet_buffer.ready = false;
+    }
+
+    if ((current_tick - last_tx) >= 200) {
+        last_tx = current_tick;
+        APP_TxStatus();
     }
 }

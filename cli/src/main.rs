@@ -87,8 +87,8 @@ impl ReaderState {
 struct AppState {
     frequency_decihertz: u32,
     clock_running: bool,
+    increment: bool,
     jump: bool,
-    load: bool,
     clear: bool,
     output: bool,
 }
@@ -98,8 +98,8 @@ impl Default for AppState {
         Self {
             frequency_decihertz: 10,
             clock_running: false,
+            increment: false,
             jump: false,
-            load: false,
             clear: false,
             output: false,
         }
@@ -108,12 +108,42 @@ impl Default for AppState {
 
 struct App {
     state: AppState,
-    counter: usize,
+    error_counter: usize,
+    packet_counter: usize,
     port: Box<dyn SerialPort>,
     serial_rx: Receiver<Result<Packet, ReadError>>,
-    serial_tx: Sender<Packet>,
+    serial_tx: Sender<TxPacket>,
     reader_thread: JoinHandle<()>,
     writer_thread: JoinHandle<()>,
+}
+
+enum TxPacket {
+    ToggleClock,
+    ChangeFrequency(u32),
+    ToggleClockEnable,
+    ToggleJump,
+    ToggleIncrement,
+    ToggleClear,
+    ToggleOutput,
+}
+
+impl TxPacket {
+    fn encode(&self) -> Packet {
+        match self {
+            Self::ToggleClock => Packet(vec![1]),
+            Self::ChangeFrequency(new_val) => {
+                let mut p = Vec::new();
+                p.push(2);
+                p.extend(new_val.to_le_bytes());
+                Packet(p)
+            },
+            Self::ToggleClockEnable => Packet(vec![3]),
+            Self::ToggleJump => Packet(vec![4]),
+            Self::ToggleIncrement => Packet(vec![5]),
+            Self::ToggleClear => Packet(vec![6]),
+            Self::ToggleOutput => Packet(vec![7]),
+        }
+    }
 }
 
 impl App {
@@ -134,7 +164,7 @@ impl App {
                     s
                 },
                 ([0xA1], ReaderState::WaitingForStarterByte) => ReaderState::WaitingForSize,
-                ([starter_byte], ReaderState::WaitingForStarterByte) => {
+                ([_], ReaderState::WaitingForStarterByte) => {
                     tx.send(Err(ReadError::BadStartByte)).unwrap();
                     ReaderState::WaitingForStarterByte
                 },
@@ -165,9 +195,9 @@ impl App {
         }
     }
 
-    fn writer_thread_entry(rx: Receiver<Packet>, mut port: Box<dyn SerialPort>) {
+    fn writer_thread_entry(rx: Receiver<TxPacket>, mut port: Box<dyn SerialPort>) {
         loop {
-            let packet = rx.recv().unwrap();
+            let packet = rx.recv().unwrap().encode();
             let mut packet_data: Vec<u8> = Vec::with_capacity(packet.0.len() + 4);
             packet_data.push(0xA1);
             packet_data.push(TryInto::try_into(packet.0.len()).unwrap());
@@ -188,7 +218,8 @@ impl App {
         let writer_thread = std::thread::spawn(move || { Self::writer_thread_entry(writer_rx, port_tx); });
         Self {
             state: AppState::default(),
-            counter: 0,
+            error_counter: 0,
+            packet_counter: 0,
             port,
             serial_rx: reader_rx,
             serial_tx: writer_tx,
@@ -197,12 +228,40 @@ impl App {
         }
     }
 
+    fn parse_status_packet(packet: &Packet) -> Option<AppState> {
+        let packet = packet.0.clone();
+        let frequency_decihertz = packet
+            .get(0..4)
+            .map(|s| u32::from_le_bytes(s.try_into().unwrap()))?;
+        let clock_running: bool = *(packet.get(4)?) != 0;
+        let increment: bool = *(packet.get(5)?) != 0;
+        let jump: bool = *(packet.get(6)?) != 0;
+        let clear: bool = *(packet.get(7)?) != 0;
+        let output: bool = *(packet.get(8)?) != 0;
+        Some(AppState {
+            frequency_decihertz,
+            clock_running,
+            increment,
+            jump,
+            clear,
+            output
+        })
+    }
+
     fn run(mut self, mut terminal: DefaultTerminal) -> std::io::Result<()> {
         loop {
             terminal.draw(|frame| self.draw(frame))?;
             while let Ok(v) = self.serial_rx.try_recv() {
-                if v.is_ok() {
-                    self.counter += 1;
+                match v {
+                    Ok(v) => {
+                        if let Some(s) = Self::parse_status_packet(&v) {
+                            self.state = s;
+                            self.packet_counter += 1;
+                        } else {
+                            self.error_counter += 1;
+                        }
+                    },
+                    Err(e) => self.error_counter += 1,
                 }
             }
             match event::poll(Duration::from_millis(50)) {
@@ -211,20 +270,12 @@ impl App {
                         if key.kind == KeyEventKind::Press {
                             match key.code {
                                 KeyCode::Char('q') => break Ok(()),
-                                KeyCode::Char('s') => {
-                                    self.serial_tx.send(Packet ( vec![0x1] )).unwrap();
-                                },
-                                KeyCode::Char('t') => {
-                                    self.state.clock_running = !self.state.clock_running;
-                                    self.serial_tx.send(Packet ( vec![
-                                        0x3,
-                                        if self.state.clock_running { 1 } else { 0 },
-                                        0x0,
-                                        0x0,
-                                        0x0,
-                                        0x0
-                                    ] )).unwrap();
-                                },
+                                KeyCode::Char('s') => { self.serial_tx.send(TxPacket::ToggleClock).unwrap(); },
+                                KeyCode::Char('t') => { self.serial_tx.send(TxPacket::ToggleClockEnable).unwrap(); },
+                                KeyCode::Char('j') => { self.serial_tx.send(TxPacket::ToggleJump).unwrap(); },
+                                KeyCode::Char('i') => { self.serial_tx.send(TxPacket::ToggleIncrement).unwrap(); },
+                                KeyCode::Char('c') => { self.serial_tx.send(TxPacket::ToggleClear).unwrap(); },
+                                KeyCode::Char('o') => { self.serial_tx.send(TxPacket::ToggleOutput).unwrap(); },
                                 _ => {},
                             }
                         }
@@ -243,13 +294,22 @@ impl App {
             Constraint::Length(1),
         ]);
         let [
-            frequency,
+            top,
             signals,
             help
         ] = vertical.areas(frame.area());
 
-        let signals_areas = Layout::horizontal([
+        let top_areas = Layout::horizontal([
+            Constraint::Fill(4),
             Constraint::Fill(1),
+            Constraint::Fill(1),
+        ]);
+
+        let [
+            clock, packets, errors
+        ] = top_areas.areas(top);
+
+        let signals_areas = Layout::horizontal([
             Constraint::Fill(1),
             Constraint::Fill(1),
             Constraint::Fill(1),
@@ -261,19 +321,27 @@ impl App {
             sig2,
             sig3,
             sig4,
-            sig5,
         ] = signals_areas.areas(signals);
 
-        let p = Paragraph::new(format!("{}", self.counter));
-        let freq_block = Block::new().borders(Borders::ALL);
-        frame.render_widget(p.block(freq_block), frequency);
-        
-        frame.render_widget(Block::new().borders(Borders::ALL), sig1);
-        frame.render_widget(Block::new().borders(Borders::ALL), sig2);
-        frame.render_widget(Block::new().borders(Borders::ALL), sig3);
-        frame.render_widget(Block::new().borders(Borders::ALL), sig4);
-        frame.render_widget(Block::new().borders(Borders::ALL), sig5);
-        frame.render_widget("(Q)uit (S)tep (C)lock (O)E (J)MP", help);
+        fn make_block(name: &str, val: String) -> Paragraph<'_> {
+            let block = Block::new().borders(Borders::ALL);
+            Paragraph::new(format!("{}: {}", name, val))
+                .block(block)
+        }
+
+        fn make_block_cond(name: &str, val: bool) -> Paragraph<'_> {
+            make_block(name, if val { "ON".to_owned() } else { "OFF".to_owned() })
+        }
+
+        frame.render_widget(make_block_cond("Clock", self.state.clock_running), clock);
+        frame.render_widget(make_block("Errors", self.error_counter.to_string()), errors);
+        frame.render_widget(make_block("Packets", self.packet_counter.to_string()), packets);
+
+        frame.render_widget(make_block_cond("INC", self.state.increment), sig1);
+        frame.render_widget(make_block_cond("JMP", self.state.jump), sig2);
+        frame.render_widget(make_block_cond("CLR", self.state.clear), sig3);
+        frame.render_widget(make_block_cond("OUT", self.state.output), sig4);
+        frame.render_widget("(Q)uit | (S)tep | (T)oggle Clock | (J)ump | (I)ncrement | (C)lear | (O)utput", help);
     }
 }
 
