@@ -1,4 +1,4 @@
-use std::{env, sync::mpsc::{self, Receiver, Sender}, thread::JoinHandle, time::Duration};
+use std::{env, error::Error, sync::mpsc::{self, Receiver, SendError, Sender}, thread::JoinHandle, time::Duration};
 use ratatui::{crossterm::event::{self, Event, KeyCode, KeyEventKind}, layout::{Constraint, Layout, Rect}, style::{Color, Style}, text::Span, widgets::{Block, Borders, Paragraph, Wrap}, DefaultTerminal, Frame};
 use serialport::{self, SerialPort};
 use tui_input::{backend::crossterm::EventHandler, Input};
@@ -116,7 +116,7 @@ struct App {
     state: AppState,
     error_counter: usize,
     packet_counter: usize,
-    port: Box<dyn SerialPort>,
+    _port: Box<dyn SerialPort>,
     serial_rx: Receiver<Result<Packet, ReadError>>,
     serial_tx: Sender<TxPacket>,
     reader_thread: JoinHandle<()>,
@@ -155,7 +155,7 @@ impl TxPacket {
 }
 
 impl App {
-    fn reader_thread_entry(tx: Sender<Result<Packet, ReadError>>, mut port: Box<dyn SerialPort>) {
+    fn reader_thread_wrap(tx: Sender<Result<Packet, ReadError>>, mut port: Box<dyn SerialPort>) -> Result<(), SendError<Result<Packet, ReadError>>> {
         const BUFFER_LEN: usize = 256;
         let mut reader_state = ReaderState::WaitingForStarterByte;
         let mut buffer: [u8; BUFFER_LEN] = [0; BUFFER_LEN];
@@ -163,17 +163,17 @@ impl App {
             let len_to_read = reader_state.get_expected_length();
             let dest_slice = &mut buffer[0..len_to_read];
             let len = match port.read(dest_slice) {
+                Ok(0) => return Ok(()),
                 Ok(len) => len,
                 Err(_) => continue,
             };
             let new_state = match (&dest_slice[0..len], reader_state) {
                 ([], s) => {
-                    println!("Empty");
                     s
                 },
                 ([0xA1], ReaderState::WaitingForStarterByte) => ReaderState::WaitingForSize,
                 ([_], ReaderState::WaitingForStarterByte) => {
-                    tx.send(Err(ReadError::BadStartByte)).unwrap();
+                    tx.send(Err(ReadError::BadStartByte))?;
                     ReaderState::WaitingForStarterByte
                 },
                 ([size], ReaderState::WaitingForSize) => {
@@ -193,7 +193,7 @@ impl App {
                     if crc.len() < 2 {
                         ReaderState::WaitingForCRC(packet, crc)
                     } else {
-                        tx.send(packet.finalize(&crc).ok_or(ReadError::BadCRC)).unwrap();
+                        tx.send(packet.finalize(&crc).ok_or(ReadError::BadCRC))?;
                         ReaderState::WaitingForStarterByte
                     }
                 },
@@ -203,9 +203,13 @@ impl App {
         }
     }
 
-    fn writer_thread_entry(rx: Receiver<TxPacket>, mut port: Box<dyn SerialPort>) {
+    fn reader_thread_entry(tx: Sender<Result<Packet, ReadError>>, port: Box<dyn SerialPort>) {
+        let _ = Self::reader_thread_wrap(tx, port);
+    }
+
+    fn writer_thread_wrap(rx: Receiver<TxPacket>, mut port: Box<dyn SerialPort>) -> Result<(), Box<dyn Error>> {
         loop {
-            let packet = rx.recv().unwrap().encode();
+            let packet = rx.recv()?.encode();
             let mut packet_data: Vec<u8> = Vec::with_capacity(packet.0.len() + 4);
             packet_data.push(0xA1);
             packet_data.push(TryInto::try_into(packet.0.len()).unwrap());
@@ -213,8 +217,12 @@ impl App {
             let crc = crc16(&packet_data);
             packet_data.push((crc & 0xff) as u8);
             packet_data.push(((crc >> 8) & 0xff) as u8);
-            port.write_all(&packet_data).unwrap();
+            port.write_all(&packet_data)?;
         }
+    }
+
+    fn writer_thread_entry(rx: Receiver<TxPacket>, port: Box<dyn SerialPort>) {
+        let _ = Self::writer_thread_wrap(rx, port);
     }
 
     fn new(port: Box<dyn SerialPort>) -> Self {
@@ -228,7 +236,7 @@ impl App {
             state: AppState::default(),
             error_counter: 0,
             packet_counter: 0,
-            port,
+            _port: port,
             serial_rx: reader_rx,
             serial_tx: writer_tx,
             reader_thread,
@@ -258,25 +266,35 @@ impl App {
         })
     }
 
-    fn run(mut self, mut terminal: DefaultTerminal) -> std::io::Result<()> {
+    fn handle_all_incoming_packets(&mut self) -> bool {
         loop {
-            terminal.draw(|frame| self.draw(frame))?;
-            while let Ok(v) = self.serial_rx.try_recv() {
-                match v {
-                    Ok(v) => {
-                        if let Some(s) = Self::parse_status_packet(&v) {
-                            self.state = s;
-                            if self.input_mode == InputMode::Normal {
-                                self.input = self.input.with_value(self.state.frequency_decihertz.to_string());
-                            }
-                            self.packet_counter += 1;
-                        } else {
-                            self.error_counter += 1;
+            match self.serial_rx.try_recv() {
+                Ok(Ok(packet)) => {
+                    if let Some(s) = Self::parse_status_packet(&packet) {
+                        self.state = s;
+                        if self.input_mode == InputMode::Normal {
+                            self.input = std::mem::take(&mut self.input).with_value(self.state.frequency_decihertz.to_string());
                         }
-                    },
-                    Err(e) => self.error_counter += 1,
-                }
+                        self.packet_counter += 1;
+                    } else {
+                        self.error_counter += 1;
+                    }
+                },
+                Ok(Err(_)) => {
+                    self.error_counter += 1;
+                },
+                Err(mpsc::TryRecvError::Empty) => break true,
+                Err(mpsc::TryRecvError::Disconnected) => break false,
             }
+        }
+    }
+
+    fn run(mut self, mut terminal: DefaultTerminal) -> Result<(JoinHandle<()>, JoinHandle<()>), Box<dyn Error>> {
+        loop {
+            if !self.handle_all_incoming_packets() {
+                break;
+            }
+            terminal.draw(|frame| self.draw(frame))?;
             match event::poll(Duration::from_millis(50)) {
                 Ok(true) => { 
                     let event = event::read()?;
@@ -285,13 +303,13 @@ impl App {
                             InputMode::Normal => {
                                 if key.kind == KeyEventKind::Press {
                                     match key.code {
-                                        KeyCode::Char('q') => break Ok(()),
-                                        KeyCode::Char('s') => { self.serial_tx.send(TxPacket::ToggleClock).unwrap(); },
-                                        KeyCode::Char('t') => { self.serial_tx.send(TxPacket::ToggleClockEnable).unwrap(); },
-                                        KeyCode::Char('j') => { self.serial_tx.send(TxPacket::ToggleJump).unwrap(); },
-                                        KeyCode::Char('i') => { self.serial_tx.send(TxPacket::ToggleIncrement).unwrap(); },
-                                        KeyCode::Char('c') => { self.serial_tx.send(TxPacket::ToggleClear).unwrap(); },
-                                        KeyCode::Char('o') => { self.serial_tx.send(TxPacket::ToggleOutput).unwrap(); },
+                                        KeyCode::Char('q') => break,
+                                        KeyCode::Char('s') => { self.serial_tx.send(TxPacket::ToggleClock)?; },
+                                        KeyCode::Char('t') => { self.serial_tx.send(TxPacket::ToggleClockEnable)?; },
+                                        KeyCode::Char('j') => { self.serial_tx.send(TxPacket::ToggleJump)?; },
+                                        KeyCode::Char('i') => { self.serial_tx.send(TxPacket::ToggleIncrement)?; },
+                                        KeyCode::Char('c') => { self.serial_tx.send(TxPacket::ToggleClear)?; },
+                                        KeyCode::Char('o') => { self.serial_tx.send(TxPacket::ToggleOutput)?; },
                                         KeyCode::Char('e') => { self.start_editing(); },
                                         _ => {},
                                     }
@@ -313,6 +331,7 @@ impl App {
                 Err(_) => todo!(),
             }
         }
+        Ok((self.writer_thread, self.reader_thread))
     }
 
     fn start_editing(&mut self) {
@@ -447,20 +466,14 @@ fn main() {
     let mut args = env::args().into_iter();
     _ = args.next();
     let serialport_device = args.next().expect("Specify serialport in arguments");
-    let mut serialport = serialport::new(serialport_device, 115200)
+    let serialport = serialport::new(serialport_device, 115200)
         .open()
         .expect("Failed to open serial port");
 
     let app = App::new(serialport);
-    let mut terminal = ratatui::init();
-    app.run(terminal).unwrap();
-    //loop {
-    //    terminal.draw(render).unwrap();
-    //    if matches!(event::read().unwrap(), Event::Key(_)) {
-    //        break;
-    //    }
-    //    let packet = rx.recv().unwrap();
-    //    print!("{}", std::str::from_utf8(&packet.unwrap().0).unwrap());
-    //}
+    let terminal = ratatui::init();
+    let (t1, t2) = app.run(terminal).unwrap();
     ratatui::restore();
+    _ = t1.join();
+    _ = t2.join();
 }
